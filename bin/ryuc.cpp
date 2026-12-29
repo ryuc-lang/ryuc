@@ -514,13 +514,13 @@ static int run_pkg_install_cli(int argc, char** argv) {
         }
 
         std::string clone_cmd =
-            "git clone --depth 1 https://github.com/ryuc/modules.git " +
+            "git clone --depth 1 https://github.com/ryuc-lang/modules.git " +
             shell_quote(temp_repo.string());
 
         std::cout << "リポジトリから '" << mod_name << "' を取得しています...\n";
         int ret = std::system(clone_cmd.c_str());
         if (ret != 0) {
-            std::cerr << "エラー: github.com/ryuc/modules.git の取得に失敗しました。\n";
+            std::cerr << "エラー: github.com/ryuc-lang/modules.git の取得に失敗しました。\n";
             return 1;
         }
 
