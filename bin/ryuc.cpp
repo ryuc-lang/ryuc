@@ -409,6 +409,150 @@ static int run_http_server_cli(int argc, char** argv) {
     return 0;
 }
 
+static int run_venv_cli(int argc, char** argv) {
+    const char* home = std::getenv("HOME");
+    if (home) {
+        fs::path flag_file = fs::path(home) / ".local" / "opt" / "ryu-lang" / "venv_enabled";
+        if (!fs::exists(flag_file)) {
+            std::cerr << "エラー: venv 機能はインストールされていません。\n"
+                      << "インストーラーを再実行して 「Ryu (仮想環境 (venv))」を選択してください。\n";
+            return 1;
+        }
+    }
+    
+    if (argc < 1) {
+        std::cerr << "エラー: venv のファルダ名を指定してください。\n"
+                  << "Usage: ryuc -m venv <folder_name>\n";
+        return 1;
+    }
+
+    std::string folder_name = argv[0];
+    fs::path venv_dir = fs::current_path() / folder_name;
+    fs::path modules_dir = venv_dir / "lib" / "modules";
+
+    try {
+        // <folder_name>/lib/modules を再帰的に作成
+        fs::create_directories(modules_dir);
+
+        // venv の管理・設定ファイルを生成
+        std::ofstream cfg(venv_dir / "ryuvenv.cfg");
+        if (cfg) {
+            cfg << "version = " << RYU_VERSION << "\n"
+                << "modules_dir = lib/modules\n";
+        }
+
+        std::cout << "仮想環境 (venv) を作成しました: " << venv_dir.string() << "\n"
+                  << "外部モジュール配置先: " << modules_dir.string() << "\n";
+         return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "エラー: venv の作成に失敗しました: " << e.what() << "\n";
+        return 1;
+    }
+}
+
+// カレントディレクトリ配下から venv の lib/modules ディレクトリを探す
+static fs::path find_venv_modules_dir(const fs::path& base_dir = fs::current_path()) {
+    for (const auto& entry : fs::directory_iterator(base_dir)) {
+        if (entry.is_directory()) {
+            fs::path candidate = entry.path() / "lib" / "modules";
+            if (fs::exists(candidate) && fs::is_directory(candidate)) {
+                return candidate;
+            }
+        }
+    }
+    return {};
+}
+
+// ryuc pkg install <module_name> / ryuc pkg list
+static int run_pkg_install_cli(int argc, char** argv) {
+    if (argc < 1) {
+        std::cerr << "Usage:\n"
+                  << "  ryuc pkg install <module_name>\n"
+                  << "  ryuc pkg list\n";
+        return 1;
+    }
+
+    fs::path modules_dir = find_venv_modules_dir();
+    if (modules_dir.empty()) {
+        std::cerr << "エラー: カレントディレクトリに venv が見つかりません。\n"
+                  << "先に 'ryuc -m venv <venv_name>' を実行してください。\n";
+        return 1;
+    }
+
+    std::string subcmd = argv[0];
+
+    // ryuc pkg list
+    if (subcmd == "list") {
+        std::cout << "インストール済みモジュール (" << modules_dir.string() << "):\n";
+        bool found = false;
+        for (const auto& entry : fs::directory_iterator(modules_dir)) {
+            if (entry.is_directory()) {
+                std::cout << "  - " << entry.path().filename().string() << "\n";
+                found = true;
+            }
+        }
+        if (!found) {
+            std::cout << "  (なし)\n";
+        }
+        return 0;
+    }
+
+    // ryuc pkg install <module_name>
+    if (subcmd == "install") {
+        if (argc < 2) {
+            std::cerr << "エラー: インストールするモジュール名を指定してください。\n"
+                      << "Usage: ryuc pkg install <module_name>\n";
+            return 1;
+        }
+
+        std::string mod_name = argv[1];
+        fs::path temp_repo = fs::temp_directory_path() / "ryu_modules_repo";
+
+        // 一時フォルダをクリーンアップして clone
+        if (fs::exists(temp_repo)) {
+            fs::remove_all(temp_repo);
+        }
+
+        std::string clone_cmd =
+            "git clone --depth 1 https://github.com/ryuc/modules.git " +
+            shell_quote(temp_repo.string());
+
+        std::cout << "リポジトリから '" << mod_name << "' を取得しています...\n";
+        int ret = std::system(clone_cmd.c_str());
+        if (ret != 0) {
+            std::cerr << "エラー: github.com/ryuc/modules.git の取得に失敗しました。\n";
+            return 1;
+        }
+
+        fs::path src_mod = temp_repo / mod_name;
+        if (!fs::exists(src_mod) || !fs::is_directory(src_mod)) {
+            std::cerr << "エラー: モジュール '" << mod_name
+                      << "' はリポジトリ内に見つかりませんでした。\n";
+            fs::remove_all(temp_repo);
+            return 1;
+        }
+
+        fs::path dst_mod = modules_dir / mod_name;
+        if (fs::exists(dst_mod)) {
+            fs::remove_all(dst_mod);
+        }
+
+        try {
+            fs::copy(src_mod, dst_mod, fs::copy_options::recursive);
+            fs::remove_all(temp_repo);
+        } catch (const std::exception& e) {
+            std::cerr << "エラー: モジュールの配置に失敗しました: " << e.what() << "\n";
+            return 1;
+        }
+
+        std::cout << "インストール完了: " << mod_name << " -> " << dst_mod.string() << "\n";
+        return 0;
+    }
+
+    std::cerr << "エラー: 不明なサブコマンド '" << subcmd << "'\n";
+    return 1;
+}
+
 } // namespace
 
 static void print_usage() {
@@ -426,7 +570,8 @@ static void print_usage() {
               << "  ryuc -h, --help\n"
               << "  ryuc pkg install <source>\n"
               << "  ryuc pkg list\n"
-              << "  ryuc -m http.server [port] [-b|--bind <addr>] [-d|--directory <dir>]\n";
+              << "  ryuc -m http.server [port] [-b|--bind <addr>] [-d|--directory <dir>]\n"
+              << "  ryuc -m venv <folder_name>\n";
 }
 
 int main(int argc, char** argv) {
@@ -464,7 +609,7 @@ int main(int argc, char** argv) {
         return print_module_functions(arg2) ? 0 : 1;
     }
     if (arg1 == "pkg") {
-        return ryu::pkg::run_pkg_cli(argc - 2, argv + 2, "");
+        return run_pkg_install_cli(argc - 2, argv + 2);
     }
     if (arg1 == "-m") {
         if (argc < 3) {
@@ -474,6 +619,9 @@ int main(int argc, char** argv) {
         std::string mod = argv[2];
         if (mod == "http.server") {
             return run_http_server_cli(argc - 3, argv + 3);
+        }
+        if (mod == "venv") {
+            return run_venv_cli(argc -3, argv + 3);
         }
         std::cerr << "エラー: モジュール '" << mod << "' は -m 実行に対応していません。\n";
         return 1;
